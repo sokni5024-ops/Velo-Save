@@ -36,6 +36,7 @@ import {
   type FileSystemDirectoryHandleLike,
   type TransferProgress,
 } from './lib/deviceSave.ts';
+import { parseApiResponse } from './lib/http.ts';
 import {
   detectPlatformPreview,
   extractUrlsFromText,
@@ -364,15 +365,19 @@ export default function App() {
           }),
         });
 
-        const payload = (await response.json()) as ResolveBatchResponse & { error?: string };
-        if (!response.ok || !Array.isArray(payload.items)) {
+        const parsed = await parseApiResponse<ResolveBatchResponse>(
+          response,
+          'មិនអាចវិភាគតំណភ្ជាប់បានទេ សូមព្យាយាមម្តងទៀត។'
+        );
+        if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.items)) {
           writePendingResolveUrls([]);
           setBannerNotice({
             type: 'error',
-            text: payload.error || 'មិនអាចវិភាគតំណភ្ជាប់បានទេ សូមព្យាយាមម្តងទៀត។',
+            text: parsed.errorMessage || 'មិនអាចវិភាគតំណភ្ជាប់បានទេ សូមព្យាយាមម្តងទៀត។',
           });
           return;
         }
+        const payload = parsed.data;
 
         const resolvedAt = Date.now();
         const stampedItems: StoredVideo[] = payload.items.map((item) => ({
@@ -464,14 +469,18 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: profileUrl }),
           });
-          const data = (await res.json()) as ExtractEpisodesResponse & { error?: string };
-          if (!res.ok || !Array.isArray(data.episodes)) {
+          const parsed = await parseApiResponse<ExtractEpisodesResponse>(
+            res,
+            'មិនអាចទាញបញ្ជីវីដេអូពី Profile នេះបានទេ។'
+          );
+          if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.episodes)) {
             if (!firstExpandError) {
               firstExpandError =
-                data.error || 'មិនអាចទាញបញ្ជីវីដេអូពី Profile នេះបានទេ។';
+                parsed.errorMessage || 'មិនអាចទាញបញ្ជីវីដេអូពី Profile នេះបានទេ។';
             }
             continue;
           }
+          const data = parsed.data;
           if (data.seriesTitle) {
             expandedTitles.push(data.seriesTitle);
           }

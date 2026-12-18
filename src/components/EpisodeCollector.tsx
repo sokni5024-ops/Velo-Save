@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EpisodeLinkItem, ExtractEpisodesResponse } from '../types.ts';
+import { parseApiResponse } from '../lib/http.ts';
 import { getPlatformDisplayName, PlatformIcon } from './PlatformIcon.tsx';
 
 const EPISODES_STORAGE_KEY = 'velosave_episodes_v1';
@@ -187,14 +188,18 @@ export function EpisodeCollector({ onSendLinksToDownloader }: EpisodeCollectorPr
         body: JSON.stringify({ url: trimmed }),
       });
 
-      const data = (await response.json()) as ExtractEpisodesResponse & { error?: string };
-      if (!response.ok || !Array.isArray(data.episodes)) {
+      const parsed = await parseApiResponse<ExtractEpisodesResponse>(
+        response,
+        'មិនអាចទាញយកបញ្ជីភាគពីតំណភ្ជាប់នេះបានទេ។'
+      );
+      if (!parsed.ok || !parsed.data || !Array.isArray(parsed.data.episodes)) {
         setNotice({
           type: 'error',
-          text: data.error || 'មិនអាចទាញយកបញ្ជីភាគពីតំណភ្ជាប់នេះបានទេ។',
+          text: parsed.errorMessage || 'មិនអាចទាញយកបញ្ជីភាគពីតំណភ្ជាប់នេះបានទេ។',
         });
         return;
       }
+      const data = parsed.data;
 
       setResult(data);
       setFilterQuery(data.detectedSeriesKeyword || '');

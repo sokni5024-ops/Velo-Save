@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium, type Browser } from 'playwright';
+import type { Browser } from 'playwright';
 
 export interface ChromiumLaunchConfig {
   executablePath?: string;
@@ -74,15 +74,6 @@ export function resolveChromiumLaunchConfig(deps: ChromiumResolverDeps = {}): Ch
   const env = deps.env ?? process.env;
   const existsSync = deps.existsSync ?? fs.existsSync;
   const readdirSync = deps.readdirSync ?? ((dir) => fs.readdirSync(dir));
-  const playwrightDefaultPath =
-    deps.playwrightDefaultPath ??
-    (() => {
-      try {
-        return chromium.executablePath();
-      } catch {
-        return undefined;
-      }
-    });
 
   const candidates: string[] = [];
 
@@ -91,7 +82,7 @@ export function resolveChromiumLaunchConfig(deps: ChromiumResolverDeps = {}): Ch
     candidates.push(envExecutable);
   }
 
-  const defaultFromPlaywright = playwrightDefaultPath();
+  const defaultFromPlaywright = deps.playwrightDefaultPath?.();
   if (defaultFromPlaywright) {
     candidates.push(defaultFromPlaywright);
   }
@@ -139,9 +130,45 @@ export function resolveChromiumLaunchConfig(deps: ChromiumResolverDeps = {}): Ch
 
 export async function launchHeadlessChromium(): Promise<Browser> {
   const config = resolveChromiumLaunchConfig();
-  return chromium.launch({
-    headless: true,
-    ...(config.executablePath ? { executablePath: config.executablePath } : {}),
-    args: config.args,
-  });
+  try {
+    const { chromium } = await import('playwright');
+    let executablePath = config.executablePath;
+    if (!executablePath) {
+      try {
+        const defaultPath = chromium.executablePath();
+        if (defaultPath && fs.existsSync(defaultPath)) {
+          executablePath = defaultPath;
+        }
+      } catch {
+        executablePath = undefined;
+      }
+    }
+
+    if (!executablePath) {
+      throw new Error('Chromium executable unavailable on this host');
+    }
+
+    const args = executablePath && !isHeadlessShellBinary(executablePath) && !config.args.includes('--headless=new')
+      ? [...config.args, '--headless=new']
+      : config.args;
+
+    return await chromium.launch({
+      headless: true,
+      executablePath,
+      args,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes('Chromium executable unavailable') ||
+      msg.includes("Executable doesn't exist") ||
+      msg.includes('Failed to launch') ||
+      msg.includes('Cannot find package')
+    ) {
+      throw new Error(
+        'មុខងារប្រមូល Profile Douyin ស្វ័យប្រវត្តិទាមទារម៉ាស៊ីនមេ Node.js + Chromium (Serverless ដូចជា Vercel មិនមាន Chromium ទេ) — សូមបើកប្រើតាម Cloud Run / AI Studio URL ឬបិទភ្ជាប់តំណ Collection/Mix ជំនួសវិញ។'
+      );
+    }
+    throw err;
+  }
 }
