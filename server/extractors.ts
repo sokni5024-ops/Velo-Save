@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import * as cheerio from 'cheerio';
-import { Ytdl } from '@distube/ytdl-core';
 import type { Platform, ResolvedVideo, VideoFormatOption } from '../src/types.ts';
 import {
   assertPublicUrl,
@@ -10,10 +9,12 @@ import {
   sanitizeFilename,
   type RenameOptions,
 } from './security.ts';
+import { extractYoutubeMedia, isConfiguredCobaltMediaUrl } from './youtubeExtractor.ts';
 
 export interface DownloadTicket {
   id: string;
   mediaUrl: string;
+  audioUrl?: string;
   thumbUrl?: string;
   headers: Record<string, string>;
   filename: string;
@@ -63,6 +64,7 @@ export function isTrustedMediaCdnUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
     if (parsed.username || parsed.password) return false;
+    if (isConfiguredCobaltMediaUrl(rawUrl)) return true;
     const host = parsed.hostname.toLowerCase();
     return TRUSTED_MEDIA_CDN_SUFFIXES.some(
       (suffix) => host === suffix || host.endsWith(`.${suffix}`)
@@ -169,7 +171,7 @@ export function createTicket(input: Omit<DownloadTicket, 'id' | 'createdAt'>): s
   pruneTickets();
   const createdAt = Date.now();
   const statelessId =
-    process.env.VERCEL === '1' || process.env.VERCEL === 'true'
+    !input.audioUrl && (process.env.VERCEL === '1' || process.env.VERCEL === 'true')
       ? encodeStatelessTicket(input, createdAt)
       : null;
   const id = statelessId || crypto.randomUUID();
@@ -268,241 +270,24 @@ const DESKTOP_UA =
 const MOBILE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1';
 
-function extractYoutubeId(urlStr: string): string | null {
-  try {
-    const parsed = new URL(urlStr);
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'youtu.be') {
-      const id = parsed.pathname.split('/').filter(Boolean)[0];
-      return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
-    }
-    const v = parsed.searchParams.get('v');
-    if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
-
-    const match = parsed.pathname.match(/\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})/);
-    return match ? match[1] : null;
-  } catch {
-    return null;
-  }
-}
-
 async function resolveYoutube(url: string, itemId: string): Promise<ResolvedVideo> {
-  const videoId = extractYoutubeId(url);
-  if (!videoId) {
-    throw new Error('រកមិនឃើញលេខសម្គាល់វីដេអូ YouTube ទេ');
-  }
-  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-
-  let title = `YouTube_${videoId}`;
-  let author: string | undefined;
-  let durationSec: number | undefined;
-  let thumbUrl: string | undefined = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-
-  const candidateFormats: Array<{
-    quality: string;
-    label: string;
-    ext: string;
-    mimeType: string;
-    mediaUrl: string;
-    filesizeLabel?: string;
-    rank: number;
-  }> = [];
-
-  // Strategy 1: YouTube Innertube player API (IOS + ANDROID clients)
-  const clients = [
-    {
-      clientName: 'IOS',
-      clientVersion: '19.29.1',
-      deviceModel: 'iPhone16,2',
-      userAgent: 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)',
-    },
-    {
-      clientName: 'ANDROID',
-      clientVersion: '19.09.37',
-      androidSdkVersion: 34,
-      userAgent: 'com.google.android.youtube/19.09.37 (Linux; U; Android 14) gzip',
-    },
-  ];
-
-  for (const client of clients) {
-    if (candidateFormats.length > 0) break;
-    try {
-      const { response } = await safeFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': client.userAgent,
-          Origin: 'https://www.youtube.com',
-        },
-        body: JSON.stringify({
-          videoId,
-          context: {
-            client: {
-              clientName: client.clientName,
-              clientVersion: client.clientVersion,
-              deviceModel: client.deviceModel,
-              androidSdkVersion: client.androidSdkVersion,
-              hl: 'en',
-              gl: 'US',
-            },
-          },
-          contentCheckOk: true,
-          racyCheckOk: true,
-        }),
-        timeoutMs: 15000,
-      });
-
-      if (!response.ok) continue;
-      const data = (await response.json()) as {
-        videoDetails?: {
-          title?: string;
-          author?: string;
-          lengthSeconds?: string;
-          thumbnail?: { thumbnails?: Array<{ url: string }> };
-        };
-        streamingData?: {
-          formats?: Array<{
-            itag?: number;
-            url?: string;
-            mimeType?: string;
-            qualityLabel?: string;
-            height?: number;
-            contentLength?: string;
-          }>;
-          adaptiveFormats?: Array<{
-            itag?: number;
-            url?: string;
-            mimeType?: string;
-            audioQuality?: string;
-            contentLength?: string;
-          }>;
-        };
-      };
-
-      if (data.videoDetails?.title) title = data.videoDetails.title;
-      if (data.videoDetails?.author) author = data.videoDetails.author;
-      if (data.videoDetails?.lengthSeconds) {
-        const parsedLen = Number(data.videoDetails.lengthSeconds);
-        if (Number.isFinite(parsedLen)) durationSec = parsedLen;
-      }
-      const thumbs = data.videoDetails?.thumbnail?.thumbnails;
-      if (thumbs && thumbs.length > 0) {
-        thumbUrl = thumbs[thumbs.length - 1].url;
-      }
-
-      const muxed = data.streamingData?.formats ?? [];
-      for (const fmt of muxed) {
-        if (!fmt.url) continue;
-        const isMp4 = (fmt.mimeType ?? '').includes('mp4');
-        if (!isMp4) continue;
-        const height = fmt.height ?? 360;
-        const qLabel = fmt.qualityLabel || `${height}p`;
-        candidateFormats.push({
-          quality: qLabel,
-          label: `MP4 · ${qLabel}`,
-          ext: 'mp4',
-          mimeType: 'video/mp4',
-          mediaUrl: fmt.url,
-          filesizeLabel: formatBytesToMb(fmt.contentLength),
-          rank: height,
-        });
-      }
-
-      const audioFmt = (data.streamingData?.adaptiveFormats ?? []).find(
-        (f) => f.url && (f.mimeType ?? '').includes('audio/mp4')
-      );
-      if (audioFmt?.url) {
-        candidateFormats.push({
-          quality: 'audio',
-          label: 'M4A · សំឡេងសុទ្ធ (Audio)',
-          ext: 'm4a',
-          mimeType: 'audio/mp4',
-          mediaUrl: audioFmt.url,
-          filesizeLabel: formatBytesToMb(audioFmt.contentLength),
-          rank: 1,
-        });
-      }
-    } catch {
-      // Fall through to next client / ytdl-core
-    }
-  }
-
-  // Strategy 2: @distube/ytdl-core fallback
-  if (candidateFormats.length === 0) {
-    try {
-      const ytdlClient = new Ytdl({ timeoutMs: 15000 });
-      const info = await ytdlClient.getInfo(canonicalUrl);
-      if (info.videoDetails?.title) title = info.videoDetails.title;
-      if (info.videoDetails?.author?.name) author = info.videoDetails.author.name;
-      if (info.videoDetails?.lengthSeconds) {
-        const sec = Number(info.videoDetails.lengthSeconds);
-        if (Number.isFinite(sec)) durationSec = sec;
-      }
-      const thumbs = info.videoDetails?.thumbnails;
-      if (thumbs && thumbs.length > 0) {
-        thumbUrl = thumbs[thumbs.length - 1].url;
-      }
-
-      const muxed = info.formats.filter(
-        (f) => f.hasVideo && f.hasAudio && typeof f.url === 'string' && f.url.length > 0 && f.container === 'mp4'
-      );
-      for (const f of muxed) {
-        if (!f.url) continue;
-        const q = f.qualityLabel || `${f.height || 360}p`;
-        candidateFormats.push({
-          quality: q,
-          label: `MP4 · ${q}`,
-          ext: 'mp4',
-          mimeType: 'video/mp4',
-          mediaUrl: f.url,
-          filesizeLabel: formatBytesToMb(f.contentLength),
-          rank: f.height || 360,
-        });
-      }
-
-      const audioOnly = info.formats.find(
-        (f) => !f.hasVideo && f.hasAudio && typeof f.url === 'string' && f.url.length > 0 && f.container === 'mp4'
-      );
-      if (audioOnly?.url) {
-        candidateFormats.push({
-          quality: 'audio',
-          label: 'M4A · សំឡេងសុទ្ធ (Audio)',
-          ext: 'm4a',
-          mimeType: 'audio/mp4',
-          mediaUrl: audioOnly.url,
-          filesizeLabel: formatBytesToMb(audioOnly.contentLength),
-          rank: 1,
-        });
-      }
-    } catch {
-      // Handled below
-    }
-  }
-
-  if (candidateFormats.length === 0) {
-    throw new Error('មិនអាចទាញយកទិន្នន័យពីតំណភ្ជាប់ YouTube នេះបានទេ (វីដេអូអាចជាឯកជន ឬត្រូវបានកម្រិត)');
-  }
-
-  // Deduplicate by quality label and sort highest quality first
-  const seenQuality = new Set<string>();
-  const sorted = candidateFormats
-    .sort((a, b) => b.rank - a.rank)
-    .filter((f) => {
-      if (seenQuality.has(f.quality)) return false;
-      seenQuality.add(f.quality);
-      return true;
-    });
+  const extracted = await extractYoutubeMedia(url);
+  const { title, author, durationSec, thumbUrl, candidates, userAgent } = extracted;
 
   const formats: VideoFormatOption[] = [];
-  for (const item of sorted) {
+  for (const item of candidates) {
     try {
       await assertPublicUrl(item.mediaUrl);
+      if (item.audioUrl) {
+        await assertPublicUrl(item.audioUrl);
+      }
       const branded = buildBrandedFilename('youtube', title, item.ext, item.quality);
       const ticketId = createTicket({
         mediaUrl: item.mediaUrl,
+        audioUrl: item.audioUrl,
         thumbUrl,
         headers: {
-          'User-Agent': DESKTOP_UA,
+          'User-Agent': userAgent || DESKTOP_UA,
           Referer: 'https://www.youtube.com/',
         },
         filename: branded,

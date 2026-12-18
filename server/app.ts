@@ -1,4 +1,5 @@
 import express from 'express';
+import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { resolveChromiumLaunchConfig } from './chromiumLaunch.ts';
@@ -127,6 +128,72 @@ export function createApiApp(): express.Express {
 
     try {
       await assertPublicUrl(ticket.mediaUrl);
+      if (ticket.audioUrl) {
+        await assertPublicUrl(ticket.audioUrl);
+        const safeName = sanitizeFilename(ticket.filename) || 'VeloSave_video.mp4';
+        const headerLines = Object.entries(ticket.headers)
+          .map(([k, v]) => `${k.replace(/[\r\n:]/g, '')}: ${v.replace(/[\r\n]/g, '')}`)
+          .join('\r\n');
+        const ffmpegHeadersArg = headerLines ? `${headerLines}\r\n` : '';
+
+        const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+        if (ffmpegHeadersArg) args.push('-headers', ffmpegHeadersArg);
+        args.push('-i', ticket.mediaUrl);
+        if (ffmpegHeadersArg) args.push('-headers', ffmpegHeadersArg);
+        args.push(
+          '-i',
+          ticket.audioUrl,
+          '-map',
+          '0:v:0',
+          '-map',
+          '1:a:0',
+          '-c',
+          'copy',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          'pipe:1'
+        );
+
+        const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let headersSent = false;
+
+        res.on('close', () => {
+          if (!ff.killed) ff.kill('SIGKILL');
+        });
+
+        ff.stdout.once('data', (firstChunk: Buffer) => {
+          headersSent = true;
+          res.status(200);
+          res.setHeader('Content-Type', ticket.mimeType || 'video/mp4');
+          res.setHeader(
+            'Content-Disposition',
+            `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`
+          );
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.write(firstChunk);
+          ff.stdout.pipe(res);
+        });
+
+        ff.on('error', () => {
+          if (!headersSent && !res.headersSent) {
+            res.status(502).json({ error: 'មិនអាចបញ្ចូលសំឡេង និងវីដេអូបានទេ' });
+          } else {
+            res.end();
+          }
+        });
+
+        ff.on('close', (code) => {
+          if (!headersSent && !res.headersSent && code !== 0) {
+            res.status(502).json({ error: 'មិនអាចទាញយកឯកសារពីប្រភពបានទេ' });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
+        return;
+      }
 
       const upstreamHeaders: Record<string, string> = {
         ...ticket.headers,
