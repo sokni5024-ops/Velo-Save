@@ -1,10 +1,5 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { JSDOM } from 'jsdom';
-import { Innertube, Platform, UniversalCache } from 'youtubei.js';
-import { BotGuardClient, getChallenge } from 'bgutils-js/botguard';
-import { WebPoMinter } from 'bgutils-js/webpo';
-import { Ytdl } from '@distube/ytdl-core';
 import { assertPublicUrl, detectAndValidateUserUrl, safeFetch } from './security.ts';
 
 export type NotubeFormat = 'mp4hd' | 'mp4' | 'm4a';
@@ -79,9 +74,10 @@ const BOTGUARD_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 const WAA_API_KEY = 'AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw';
 
 let shimInitialized = false;
-function ensureYoutubeJsEvalShim(): void {
+async function ensureYoutubeJsEvalShim(): Promise<void> {
   if (shimInitialized) return;
   shimInitialized = true;
+  const { Platform } = await import('youtubei.js');
   Platform.shim.eval = async (data, env) => {
     const properties: string[] = [];
     if (env.n) {
@@ -339,10 +335,13 @@ export function selectYoutubeCandidates(input: {
     });
 }
 
-let cachedMinter: { minter: WebPoMinter; expiresAt: number } | null = null;
-let minterPromise: Promise<WebPoMinter | null> | null = null;
+type WebPoMinterInstance = Awaited<
+  ReturnType<(typeof import('bgutils-js/webpo'))['WebPoMinter']['create']>
+>;
+let cachedMinter: { minter: WebPoMinterInstance; expiresAt: number } | null = null;
+let minterPromise: Promise<WebPoMinterInstance | null> | null = null;
 
-async function getBotGuardMinter(): Promise<WebPoMinter | null> {
+async function getBotGuardMinter(): Promise<WebPoMinterInstance | null> {
   if (cachedMinter && Date.now() < cachedMinter.expiresAt) {
     return cachedMinter.minter;
   }
@@ -350,6 +349,12 @@ async function getBotGuardMinter(): Promise<WebPoMinter | null> {
 
   minterPromise = (async () => {
     try {
+      const [{ JSDOM }, { BotGuardClient, getChallenge }, { WebPoMinter }] = await Promise.all([
+        import('jsdom'),
+        import('bgutils-js/botguard'),
+        import('bgutils-js/webpo'),
+      ]);
+
       const globalTarget = globalThis as unknown as {
         window?: unknown;
         document?: unknown;
@@ -1103,7 +1108,7 @@ export async function resolveAmpxLazyDownload(lazy: AmpxLazyTicket): Promise<str
   if (inFlight) return inFlight;
 
   const isVercel = process.env.VERCEL === '1' || process.env.VERCEL === 'true';
-  const primaryTimeoutMs = isVercel ? 44_000 : 90_000;
+  const primaryTimeoutMs = isVercel ? 24_000 : 90_000;
 
   const promise = (async () => {
     try {
@@ -1116,7 +1121,7 @@ export async function resolveAmpxLazyDownload(lazy: AmpxLazyTicket): Promise<str
         try {
           const sdUrl = await executeAmpxJob(
             { ...lazy, quality: '480p' },
-            isVercel ? 35_000 : 60_000
+            isVercel ? 22_000 : 60_000
           );
           completedAmpxCache.set(cacheKey, { url: sdUrl, expiresAt: Date.now() + 15 * 60 * 1000 });
           return sdUrl;
@@ -1177,101 +1182,103 @@ export async function extractYoutubeMedia(
   let candidates: YoutubeCandidate[] = [];
   let saw403Sorry = false;
 
-  // Strategy 1: youtubei.js + BotGuard PO Token (and optional YOUTUBE_COOKIES)
-  try {
-    ensureYoutubeJsEvalShim();
-    const minter = await getBotGuardMinter();
-    const poToken = minter ? await minter.mintAsWebsafeString(videoId).catch(() => undefined) : undefined;
-    const watchCfg = await getWatchSessionConfig(canonicalUrl, cookieHeader);
+  // Strategy 1: youtubei.js + BotGuard PO Token (when cookies are configured)
+  if (cookieHeader) {
+    try {
+      await ensureYoutubeJsEvalShim();
+      const { Innertube, UniversalCache } = await import('youtubei.js');
+      const minter = await getBotGuardMinter();
+      const poToken = minter ? await minter.mintAsWebsafeString(videoId).catch(() => undefined) : undefined;
+      const watchCfg = await getWatchSessionConfig(canonicalUrl, cookieHeader);
 
-    const yt = await Innertube.create({
-      cache: new UniversalCache(false),
-      cookie: cookieHeader,
-      po_token: poToken,
-      visitor_data: watchCfg?.visitorData,
-      generate_session_locally: !watchCfg?.visitorData && !cookieHeader,
-    });
+      const yt = await Innertube.create({
+        cache: new UniversalCache(false),
+        cookie: cookieHeader,
+        po_token: poToken,
+        visitor_data: watchCfg?.visitorData,
+        generate_session_locally: !watchCfg?.visitorData && !cookieHeader,
+      });
 
-    type YtClient = NonNullable<NonNullable<Parameters<Innertube['getBasicInfo']>[1]>['client']>;
-    const clientsToTry: YtClient[] = cookieHeader
-      ? ['WEB', 'TV']
-      : ['ANDROID_VR', 'WEB'];
+      type InnertubeInstance = Awaited<ReturnType<(typeof import('youtubei.js'))['Innertube']['create']>>;
+      type YtClient = NonNullable<NonNullable<Parameters<InnertubeInstance['getBasicInfo']>[1]>['client']>;
+      const clientsToTry: YtClient[] = ['WEB', 'TV'];
 
-    let botBlockCount = 0;
-    for (const client of clientsToTry) {
-      if (candidates.length > 0) break;
-      try {
-        const info = await yt.getBasicInfo(videoId, { client });
-        if (info.basic_info?.title) title = info.basic_info.title;
-        if (info.basic_info?.author) author = info.basic_info.author;
-        if (typeof info.basic_info?.duration === 'number' && info.basic_info.duration > 0) {
-          durationSec = info.basic_info.duration;
-        }
-        const thumbs = info.basic_info?.thumbnail;
-        if (thumbs && thumbs.length > 0 && thumbs[0]?.url) {
-          thumbUrl = thumbs[0].url;
-        }
-
-        const status = info.playability_status?.status;
-        const reason = info.playability_status?.reason;
-        if (reason) failureReasons.push(`${client}:${status || 'ERR'}:${reason}`);
-
-        if (reason && classifyYoutubeFailure([reason]) === 'bot_check') {
-          botBlockCount += 1;
-          if (botBlockCount >= 2) break;
-          continue;
-        }
-
-        const rawMuxed = info.streaming_data?.formats ?? [];
-        const rawAdaptive = info.streaming_data?.adaptive_formats ?? [];
-
-        const mapFormat = async (f: (typeof rawMuxed)[number]): Promise<RawYoutubeStream | null> => {
-          if (f.is_type_otf) return null;
-          let resolvedUrl = '';
-          try {
-            resolvedUrl = await f.decipher(yt.session.player);
-          } catch {
-            resolvedUrl = f.url ?? '';
+      let botBlockCount = 0;
+      for (const client of clientsToTry) {
+        if (candidates.length > 0) break;
+        try {
+          const info = await yt.getBasicInfo(videoId, { client });
+          if (info.basic_info?.title) title = info.basic_info.title;
+          if (info.basic_info?.author) author = info.basic_info.author;
+          if (typeof info.basic_info?.duration === 'number' && info.basic_info.duration > 0) {
+            durationSec = info.basic_info.duration;
           }
-          if (!resolvedUrl) return null;
-          return {
-            url: resolvedUrl,
-            mimeType: f.mime_type || '',
-            qualityLabel: f.quality_label,
-            height: f.height,
-            bitrate: f.bitrate,
-            contentLength: f.content_length,
-            hasVideo: f.has_video,
-            hasAudio: f.has_audio,
-            isDubbed: f.is_dubbed,
-            isAutoDubbed: f.is_auto_dubbed,
+          const thumbs = info.basic_info?.thumbnail;
+          if (thumbs && thumbs.length > 0 && thumbs[0]?.url) {
+            thumbUrl = thumbs[0].url;
+          }
+
+          const status = info.playability_status?.status;
+          const reason = info.playability_status?.reason;
+          if (reason) failureReasons.push(`${client}:${status || 'ERR'}:${reason}`);
+
+          if (reason && classifyYoutubeFailure([reason]) === 'bot_check') {
+            botBlockCount += 1;
+            if (botBlockCount >= 2) break;
+            continue;
+          }
+
+          const rawMuxed = info.streaming_data?.formats ?? [];
+          const rawAdaptive = info.streaming_data?.adaptive_formats ?? [];
+
+          const mapFormat = async (f: (typeof rawMuxed)[number]): Promise<RawYoutubeStream | null> => {
+            if (f.is_type_otf) return null;
+            let resolvedUrl = '';
+            try {
+              resolvedUrl = await f.decipher(yt.session.player);
+            } catch {
+              resolvedUrl = f.url ?? '';
+            }
+            if (!resolvedUrl) return null;
+            return {
+              url: resolvedUrl,
+              mimeType: f.mime_type || '',
+              qualityLabel: f.quality_label,
+              height: f.height,
+              bitrate: f.bitrate,
+              contentLength: f.content_length,
+              hasVideo: f.has_video,
+              hasAudio: f.has_audio,
+              isDubbed: f.is_dubbed,
+              isAutoDubbed: f.is_auto_dubbed,
+            };
           };
-        };
 
-        const muxedStreams = (await Promise.all(rawMuxed.map(mapFormat))).filter(
-          (item): item is RawYoutubeStream => item !== null
-        );
-        const adaptiveStreams = (await Promise.all(rawAdaptive.map(mapFormat))).filter(
-          (item): item is RawYoutubeStream => item !== null
-        );
+          const muxedStreams = (await Promise.all(rawMuxed.map(mapFormat))).filter(
+            (item): item is RawYoutubeStream => item !== null
+          );
+          const adaptiveStreams = (await Promise.all(rawAdaptive.map(mapFormat))).filter(
+            (item): item is RawYoutubeStream => item !== null
+          );
 
-        candidates = selectYoutubeCandidates({
-          muxedFormats: muxedStreams,
-          adaptiveFormats: adaptiveStreams,
-          hasFfmpeg: ffmpegAvailable,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        failureReasons.push(`${client}:${msg}`);
-        if (msg.includes('403')) {
-          saw403Sorry = true;
-          break;
+          candidates = selectYoutubeCandidates({
+            muxedFormats: muxedStreams,
+            adaptiveFormats: adaptiveStreams,
+            hasFfmpeg: ffmpegAvailable,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          failureReasons.push(`${client}:${msg}`);
+          if (msg.includes('403')) {
+            saw403Sorry = true;
+            break;
+          }
         }
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failureReasons.push(`ytjs:${msg}`);
     }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    failureReasons.push(`ytjs:${msg}`);
   }
 
   // Strategy 2: Direct modern ANDROID 20.10.38 Innertube call (only if not already 403-throttled)
@@ -1397,9 +1404,10 @@ export async function extractYoutubeMedia(
     }
   }
 
-  // Strategy 3: @distube/ytdl-core fallback (if not already 403-throttled)
-  if (candidates.length === 0 && !saw403Sorry) {
+  // Strategy 3: @distube/ytdl-core fallback (when cookies are configured and not 403-throttled)
+  if (candidates.length === 0 && !saw403Sorry && cookieHeader) {
     try {
+      const { Ytdl } = await import('@distube/ytdl-core');
       const ytdlClient = new Ytdl({
         timeoutMs: 12000,
         ...(cookieHeader ? { headers: { Cookie: cookieHeader } } : {}),
