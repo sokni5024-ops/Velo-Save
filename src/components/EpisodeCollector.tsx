@@ -14,7 +14,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { EpisodeLinkItem, ExtractEpisodesResponse } from '../types.ts';
+import type { EpisodeLinkItem, ExtractEpisodesResponse, ResolvedVideo } from '../types.ts';
 import { parseApiResponse } from '../lib/http.ts';
 import { getPlatformDisplayName, PlatformIcon } from './PlatformIcon.tsx';
 
@@ -82,7 +82,11 @@ async function copyTextSafely(text: string): Promise<boolean> {
 interface EpisodeCollectorProps {
   onSendLinksToDownloader: (
     urls: string[],
-    options?: { autoResolve?: boolean; seriesTitle?: string }
+    options?: {
+      autoResolve?: boolean;
+      seriesTitle?: string;
+      resolvedVideos?: ResolvedVideo[];
+    }
   ) => void;
 }
 
@@ -491,9 +495,16 @@ export function EpisodeCollector({ onSendLinksToDownloader }: EpisodeCollectorPr
                   type="button"
                   onClick={() => {
                     if (selectedEpisodes.length === 0) return;
+                    const resolvedVideos = selectedEpisodes
+                      .map((ep) => ep.resolvedVideo)
+                      .filter((v): v is ResolvedVideo => Boolean(v && v.status === 'ready'));
                     onSendLinksToDownloader(
                       selectedEpisodes.map((ep) => ep.url),
-                      { autoResolve: true, seriesTitle: result.seriesTitle }
+                      {
+                        autoResolve: true,
+                        seriesTitle: result.seriesTitle,
+                        resolvedVideos,
+                      }
                     );
                   }}
                   disabled={selectedEpisodes.length === 0}

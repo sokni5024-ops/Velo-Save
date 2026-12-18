@@ -341,6 +341,31 @@ export default function App() {
     }
   };
 
+  const appendResolvedVideos = (items: ResolvedVideo[]) => {
+    if (items.length === 0) return;
+    const resolvedAt = Date.now();
+    const stampedItems: StoredVideo[] = items.map((item) => ({
+      ...item,
+      resolvedAt,
+    }));
+
+    setQueue((prev) => {
+      const existingUrls = new Set(prev.map((p) => p.sourceUrl));
+      const fresh = stampedItems.filter((item) => !existingUrls.has(item.sourceUrl));
+      return [...prev, ...fresh];
+    });
+
+    setSelectedFormats((prev) => {
+      const next = { ...prev };
+      for (const item of stampedItems) {
+        if (item.status === 'ready' && item.formats.length > 0) {
+          next[item.id] = pickPreferredTicketId(item, qualityPref);
+        }
+      }
+      return next;
+    });
+  };
+
   const resolveUrlsInChunks = async (urlsToResolve: string[], clearInputOnSuccess: boolean) => {
     if (urlsToResolve.length === 0) return;
     const startedAt = performance.now();
@@ -379,27 +404,7 @@ export default function App() {
         }
         const payload = parsed.data;
 
-        const resolvedAt = Date.now();
-        const stampedItems: StoredVideo[] = payload.items.map((item) => ({
-          ...item,
-          resolvedAt,
-        }));
-
-        setQueue((prev) => {
-          const existingUrls = new Set(prev.map((p) => p.sourceUrl));
-          const fresh = stampedItems.filter((item) => !existingUrls.has(item.sourceUrl));
-          return [...prev, ...fresh];
-        });
-
-        setSelectedFormats((prev) => {
-          const next = { ...prev };
-          for (const item of stampedItems) {
-            if (item.status === 'ready' && item.formats.length > 0) {
-              next[item.id] = pickPreferredTicketId(item, qualityPref);
-            }
-          }
-          return next;
-        });
+        appendResolvedVideos(payload.items);
 
         resolvedCount += chunk.length;
         writePendingResolveUrls(urlsToResolve.slice(i + CHUNK_SIZE));
@@ -459,6 +464,7 @@ export default function App() {
     const expandedUrls: string[] = [...directVideoUrls];
     const seenExpanded = new Set(expandedUrls);
     const expandedTitles: string[] = [];
+    const preResolvedMap = new Map<string, ResolvedVideo>();
     let firstExpandError: string | null = null;
 
     try {
@@ -489,6 +495,9 @@ export default function App() {
               seenExpanded.add(ep.url);
               expandedUrls.push(ep.url);
             }
+            if (ep.resolvedVideo && ep.resolvedVideo.status === 'ready') {
+              preResolvedMap.set(ep.url, ep.resolvedVideo);
+            }
           }
         } catch {
           if (!firstExpandError) {
@@ -508,15 +517,29 @@ export default function App() {
       return;
     }
 
-    setRawInput(expandedUrls.join('\n'));
-    setBannerNotice({
-      type: 'info',
-      text: `ប្រមូលបាន ${expandedUrls.length} វីដេអូ${
-        expandedTitles.length > 0 ? ` ពី «${expandedTitles[0]}»` : ''
-      } — កំពុងរៀបចំសម្រាប់ទាញយកទាំងអស់...`,
-    });
+    const preResolvedItems = expandedUrls
+      .map((u) => preResolvedMap.get(u))
+      .filter((v): v is ResolvedVideo => Boolean(v));
+    const remainingUrls = expandedUrls.filter((u) => !preResolvedMap.has(u));
 
-    await resolveUrlsInChunks(expandedUrls, true);
+    if (preResolvedItems.length > 0) {
+      appendResolvedVideos(preResolvedItems);
+      setActiveFilter('all');
+    }
+
+    if (remainingUrls.length > 0) {
+      setRawInput(remainingUrls.join('\n'));
+      setBannerNotice({
+        type: 'info',
+        text: `ប្រមូលបាន ${expandedUrls.length} វីដេអូ${
+          expandedTitles.length > 0 ? ` ពី «${expandedTitles[0]}»` : ''
+        } — កំពុងរៀបចំសម្រាប់ទាញយកទាំងអស់...`,
+      });
+      await resolveUrlsInChunks(remainingUrls, true);
+    } else {
+      setRawInput('');
+    }
+
     setBannerNotice((prev) =>
       prev?.type === 'error'
         ? prev
@@ -531,21 +554,55 @@ export default function App() {
 
   const handleReceiveSeriesLinks = (
     urls: string[],
-    options?: { autoResolve?: boolean; seriesTitle?: string }
+    options?: {
+      autoResolve?: boolean;
+      seriesTitle?: string;
+      resolvedVideos?: ResolvedVideo[];
+    }
   ) => {
     if (urls.length === 0) return;
-    setRawInput(urls.join('\n'));
     setWorkspaceMode('downloader');
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
+    const preResolvedMap = new Map<string, ResolvedVideo>();
+    if (options?.resolvedVideos) {
+      for (const item of options.resolvedVideos) {
+        if (item && item.status === 'ready') {
+          preResolvedMap.set(item.sourceUrl, item);
+        }
+      }
+    }
+
     if (options?.autoResolve) {
+      const preResolvedItems = urls
+        .map((u) => preResolvedMap.get(u))
+        .filter((v): v is ResolvedVideo => Boolean(v));
+      const remainingUrls = urls.filter((u) => !preResolvedMap.has(u));
+
+      if (preResolvedItems.length > 0) {
+        appendResolvedVideos(preResolvedItems);
+        setActiveFilter('all');
+      }
+
+      if (remainingUrls.length === 0) {
+        setRawInput('');
+        setBannerNotice({
+          type: 'info',
+          text: `បានរៀបចំ ${urls.length} វីដេអូ${
+            options.seriesTitle ? ` ពី «${options.seriesTitle}»` : ''
+          } រួចរាល់ — ចុច «ទាញយកទាំងអស់» ខាងក្រោមដើម្បីរក្សាទុក។`,
+        });
+        return;
+      }
+
+      setRawInput(remainingUrls.join('\n'));
       setBannerNotice({
         type: 'info',
         text: `បានប្រមូល ${urls.length} វីដេអូ${
           options.seriesTitle ? ` ពី «${options.seriesTitle}»` : ''
         } — កំពុងរៀបចំទាញយកទាំងអស់ដោយស្វ័យប្រវត្តិ...`,
       });
-      void resolveUrlsInChunks(urls, true).then(() => {
+      void resolveUrlsInChunks(remainingUrls, true).then(() => {
         setBannerNotice((prev) =>
           prev?.type === 'error'
             ? prev
@@ -560,6 +617,7 @@ export default function App() {
       return;
     }
 
+    setRawInput(urls.join('\n'));
     setBannerNotice({
       type: 'info',
       text: `បានបញ្ចូលតំណ ${urls.length} ភាគតាមលំដាប់រួចរាល់ — សូមចុច «វិភាគ និងរៀបចំទាញយក» ដើម្បីទាញយក។`,

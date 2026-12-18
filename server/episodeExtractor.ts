@@ -1,8 +1,12 @@
 import crypto from 'node:crypto';
 import * as cheerio from 'cheerio';
-import type { EpisodeLinkItem, ExtractEpisodesResponse, Platform } from '../src/types.ts';
+import type { EpisodeLinkItem, ExtractEpisodesResponse, Platform, ResolvedVideo } from '../src/types.ts';
 import { launchHeadlessChromium } from './chromiumLaunch.ts';
-import { seedDouyinMediaCache } from './extractors.ts';
+import {
+  buildResolvedFromCachedDouyin,
+  seedDouyinMediaCache,
+  type CachedDouyinMedia,
+} from './extractors.ts';
 import { assertPublicUrl, safeFetch } from './security.ts';
 
 const DESKTOP_UA =
@@ -980,8 +984,10 @@ async function scrapeDouyinViaPlaywright(
 ): Promise<{
   candidates: RawEpisodeCandidate[];
   seriesTitle: string;
+  mediaByAwemeId: Map<string, Omit<CachedDouyinMedia, 'cachedAt'>>;
 }> {
   const candidates: RawEpisodeCandidate[] = [];
+  const mediaByAwemeId = new Map<string, Omit<CachedDouyinMedia, 'cachedAt'>>();
   let seriesTitle = '';
   const discoveredMixIds = new Set<string>();
 
@@ -1003,6 +1009,13 @@ async function scrapeDouyinViaPlaywright(
       Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
     });
     const page = await context.newPage();
+    await page.route('**/*', (route) => {
+      const type = route.request().resourceType();
+      if (type === 'image' || type === 'media' || type === 'font') {
+        return route.abort();
+      }
+      return route.continue();
+    });
 
     const postsMap = new Map<string, any>();
     page.on('response', async (res) => {
@@ -1045,15 +1058,15 @@ async function scrapeDouyinViaPlaywright(
 
     await page.goto(navigationUrl, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
 
-    // Wait for Douyin bdms security tokens (xmst + UIFID cookie) so window.fetch gets signed automatically
+    // Wait for Douyin bdms security token (xmst) so window.fetch gets signed automatically
     await page
       .waitForFunction(
-        () => Boolean(window.localStorage.getItem('xmst')) && document.cookie.includes('UIFID'),
+        () => Boolean(window.localStorage.getItem('xmst')),
         null,
-        { timeout: 22000 }
+        { timeout: 10000 }
       )
       .catch(() => {});
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(800);
 
     // Primary strategy for creator profiles: paginate Douyin web aweme/post inside the initialized browser session
     if (secUid) {
@@ -1411,6 +1424,9 @@ async function scrapeDouyinViaPlaywright(
 
     if (cacheSeeds.length > 0) {
       seedDouyinMediaCache(cacheSeeds);
+      for (const seed of cacheSeeds) {
+        mediaByAwemeId.set(seed.awemeId, seed);
+      }
     }
 
     // Only expand mixes additionally when not already collecting a complete profile feed
@@ -1456,7 +1472,7 @@ async function scrapeDouyinViaPlaywright(
     await browser.close().catch(() => {});
   }
 
-  return { candidates, seriesTitle };
+  return { candidates, seriesTitle, mediaByAwemeId };
 }
 
 async function extractDouyinEpisodes(url: string): Promise<ExtractEpisodesResponse> {
@@ -1568,6 +1584,7 @@ async function extractDouyinEpisodes(url: string): Promise<ExtractEpisodesRespon
   }
 
   // If we have secUid or singleVideoId, launch Playwright headless to reliably scrape the creator profile / modal
+  let mediaByAwemeId = new Map<string, Omit<CachedDouyinMedia, 'cachedAt'>>();
   if (candidates.length === 0 && (secUid || singleVideoId)) {
     const targetProfileUrl = secUid
       ? `https://www.iesdouyin.com/share/user/${encodeURIComponent(secUid)}`
@@ -1578,6 +1595,7 @@ async function extractDouyinEpisodes(url: string): Promise<ExtractEpisodesRespon
       sourceKind === 'profile'
     );
     candidates = scraped.candidates;
+    mediaByAwemeId = scraped.mediaByAwemeId;
     if (!seriesTitle && scraped.seriesTitle) {
       seriesTitle = scraped.seriesTitle;
     }
@@ -1595,6 +1613,25 @@ async function extractDouyinEpisodes(url: string): Promise<ExtractEpisodesRespon
     'douyin',
     defaultNewestFirst
   );
+
+  if (mediaByAwemeId.size > 0) {
+    await Promise.all(
+      episodes.map(async (ep) => {
+        const awemeId = ep.url.match(/\/video\/(\d+)/)?.[1];
+        if (!awemeId) return;
+        const seed = mediaByAwemeId.get(awemeId);
+        if (!seed) return;
+        const resolved: ResolvedVideo | null = await buildResolvedFromCachedDouyin(
+          ep.url,
+          seed,
+          ep.id
+        );
+        if (resolved) {
+          ep.resolvedVideo = resolved;
+        }
+      })
+    );
+  }
 
   const detectedSeriesKeyword =
     sourceKind === 'episode' ? deriveSeriesKeyword(seedTitle, episodes) : undefined;

@@ -39,6 +39,7 @@ export interface EpisodeLinkItem {
   platform: Platform;
   durationSec?: number;
   thumbnailUrl?: string;
+  resolvedVideo?: ResolvedVideo;
 }
 
 export interface ExtractEpisodesResponse {

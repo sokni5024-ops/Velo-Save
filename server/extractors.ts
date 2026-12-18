@@ -7,6 +7,7 @@ import {
   buildBrandedFilename,
   detectAndValidateUserUrl,
   safeFetch,
+  sanitizeFilename,
   type RenameOptions,
 } from './security.ts';
 
@@ -25,6 +26,131 @@ const TICKET_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_TICKETS = 5000;
 const ticketStore = new Map<string, DownloadTicket>();
 
+const TRUSTED_MEDIA_CDN_SUFFIXES = [
+  'douyinvod.com',
+  'douyinpic.com',
+  'douyinstatic.com',
+  'douyin.com',
+  'iesdouyin.com',
+  'byteimg.com',
+  'bytecdn.cn',
+  'bytedance.com',
+  'bytescm.com',
+  'ibytedtos.com',
+  'huoshanstatic.com',
+  'pstatp.com',
+  'zjcdn.com',
+  'ixigua.com',
+  'amemv.com',
+  'snssdk.com',
+  'tiktokcdn.com',
+  'tiktokcdn-us.com',
+  'tiktokcdn-eu.com',
+  'tiktokv.com',
+  'muscdn.com',
+  'fbcdn.net',
+  'fbsbx.com',
+  'googlevideo.com',
+  'ytimg.com',
+  'ggpht.com',
+  'akamaized.net',
+  '163.com',
+  '126.net',
+];
+
+export function isTrustedMediaCdnUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return TRUSTED_MEDIA_CDN_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getServerlessDefaultHeaders(platform: Platform): Record<string, string> {
+  if (platform === 'douyin') {
+    return { 'User-Agent': DESKTOP_UA, Referer: 'https://www.douyin.com/' };
+  }
+  if (platform === 'tiktok') {
+    return { 'User-Agent': DESKTOP_UA, Referer: 'https://www.tiktok.com/' };
+  }
+  if (platform === 'facebook') {
+    return { 'User-Agent': DESKTOP_UA, Referer: 'https://www.facebook.com/' };
+  }
+  return { 'User-Agent': DESKTOP_UA };
+}
+
+export function encodeStatelessTicket(
+  input: Omit<DownloadTicket, 'id' | 'createdAt'>,
+  createdAt = Date.now()
+): string | null {
+  if (!isTrustedMediaCdnUrl(input.mediaUrl)) return null;
+  const safeThumb =
+    input.thumbUrl && isTrustedMediaCdnUrl(input.thumbUrl) ? input.thumbUrl : undefined;
+  const payload = {
+    u: input.mediaUrl,
+    ...(safeThumb ? { t: safeThumb } : {}),
+    f: sanitizeFilename(input.filename) || 'VeloSave_video.mp4',
+    m: input.mimeType || 'video/mp4',
+    p: input.platform,
+    c: createdAt,
+  };
+  return `vs1.${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+}
+
+export function decodeStatelessTicket(id: string): DownloadTicket | null {
+  if (!id.startsWith('vs1.')) return null;
+  try {
+    const raw = Buffer.from(id.slice(4), 'base64url').toString('utf8');
+    const parsed = JSON.parse(raw) as {
+      u?: unknown;
+      t?: unknown;
+      f?: unknown;
+      m?: unknown;
+      p?: unknown;
+      c?: unknown;
+    };
+    if (
+      typeof parsed.u !== 'string' ||
+      !isTrustedMediaCdnUrl(parsed.u) ||
+      typeof parsed.c !== 'number' ||
+      !Number.isFinite(parsed.c)
+    ) {
+      return null;
+    }
+    if (Date.now() - parsed.c > TICKET_TTL_MS) {
+      return null;
+    }
+    const platform: Platform =
+      parsed.p === 'youtube' ||
+      parsed.p === 'facebook' ||
+      parsed.p === 'tiktok' ||
+      parsed.p === 'douyin'
+        ? parsed.p
+        : 'douyin';
+    const thumbUrl =
+      typeof parsed.t === 'string' && isTrustedMediaCdnUrl(parsed.t) ? parsed.t : undefined;
+    return {
+      id,
+      mediaUrl: parsed.u,
+      thumbUrl,
+      headers: getServerlessDefaultHeaders(platform),
+      filename:
+        typeof parsed.f === 'string' ? sanitizeFilename(parsed.f) || 'VeloSave_video.mp4' : 'VeloSave_video.mp4',
+      mimeType: typeof parsed.m === 'string' && parsed.m.length < 64 ? parsed.m : 'video/mp4',
+      platform,
+      createdAt: parsed.c,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function pruneTickets(): void {
   const now = Date.now();
   for (const [id, ticket] of ticketStore.entries()) {
@@ -41,11 +167,16 @@ function pruneTickets(): void {
 
 export function createTicket(input: Omit<DownloadTicket, 'id' | 'createdAt'>): string {
   pruneTickets();
-  const id = crypto.randomUUID();
+  const createdAt = Date.now();
+  const statelessId =
+    process.env.VERCEL === '1' || process.env.VERCEL === 'true'
+      ? encodeStatelessTicket(input, createdAt)
+      : null;
+  const id = statelessId || crypto.randomUUID();
   ticketStore.set(id, {
     ...input,
     id,
-    createdAt: Date.now(),
+    createdAt,
   });
   return id;
 }
@@ -53,12 +184,17 @@ export function createTicket(input: Omit<DownloadTicket, 'id' | 'createdAt'>): s
 export function getTicket(id: string): DownloadTicket | null {
   if (!id || typeof id !== 'string') return null;
   const ticket = ticketStore.get(id);
-  if (!ticket) return null;
-  if (Date.now() - ticket.createdAt > TICKET_TTL_MS) {
-    ticketStore.delete(id);
-    return null;
+  if (ticket) {
+    if (Date.now() - ticket.createdAt > TICKET_TTL_MS) {
+      ticketStore.delete(id);
+      return null;
+    }
+    return ticket;
   }
-  return ticket;
+  if (id.startsWith('vs1.')) {
+    return decodeStatelessTicket(id);
+  }
+  return null;
 }
 
 export interface CachedDouyinMedia {
@@ -624,6 +760,95 @@ async function resolveTiktokDirect(url: string, itemId: string): Promise<Resolve
   }
 }
 
+export async function buildResolvedFromCachedDouyin(
+  url: string,
+  cached: Omit<CachedDouyinMedia, 'cachedAt'>,
+  itemId: string = crypto.randomUUID(),
+  renameOptions?: RenameOptions
+): Promise<ResolvedVideo | null> {
+  const title = cached.title?.trim() || `Douyin_${cached.awemeId}`;
+  const formats: VideoFormatOption[] = [];
+  const entries: Array<{
+    quality: string;
+    label: string;
+    ext: string;
+    mimeType: string;
+    mediaUrl: string;
+    filesizeLabel?: string;
+  }> = [
+    {
+      quality: 'HD',
+      label: 'MP4 · គ្មាន Watermark',
+      ext: 'mp4',
+      mimeType: 'video/mp4',
+      mediaUrl: cached.hdUrl,
+      filesizeLabel: formatBytesToMb(cached.hdSizeBytes),
+    },
+  ];
+  if (cached.sdUrl && cached.sdUrl !== cached.hdUrl) {
+    entries.push({
+      quality: 'SD',
+      label: 'MP4 · SD លឿន',
+      ext: 'mp4',
+      mimeType: 'video/mp4',
+      mediaUrl: cached.sdUrl,
+      filesizeLabel: formatBytesToMb(cached.sdSizeBytes),
+    });
+  }
+  if (cached.audioUrl) {
+    entries.push({
+      quality: 'audio',
+      label: 'MP3 · សំឡេងសុទ្ធ (Audio)',
+      ext: 'mp3',
+      mimeType: 'audio/mpeg',
+      mediaUrl: cached.audioUrl,
+    });
+  }
+
+  for (const entry of entries) {
+    try {
+      await assertPublicUrl(entry.mediaUrl);
+      const branded = buildBrandedFilename('douyin', title, entry.ext, entry.quality, renameOptions);
+      const ticketId = createTicket({
+        mediaUrl: entry.mediaUrl,
+        thumbUrl: cached.thumbUrl,
+        headers: {
+          'User-Agent': DESKTOP_UA,
+          Referer: 'https://www.douyin.com/',
+        },
+        filename: branded,
+        mimeType: entry.mimeType,
+        platform: 'douyin',
+      });
+      formats.push({
+        quality: entry.quality,
+        label: entry.label,
+        ext: entry.ext,
+        filename: branded,
+        ticketId,
+        filesizeLabel: entry.filesizeLabel,
+      });
+    } catch {
+      // Skip invalid cached URL
+    }
+  }
+
+  if (formats.length === 0) return null;
+
+  return {
+    id: itemId,
+    sourceUrl: url,
+    platform: 'douyin',
+    title,
+    author: cached.author,
+    durationSec: cached.durationSec,
+    thumbnailUrl: cached.thumbUrl ? `/api/thumb?id=${formats[0].ticketId}` : undefined,
+    brandedFilename: formats[0].filename,
+    formats,
+    status: 'ready',
+  };
+}
+
 async function resolveDouyinDirect(url: string, itemId: string): Promise<ResolvedVideo | null> {
   try {
     let awemeId =
@@ -645,87 +870,8 @@ async function resolveDouyinDirect(url: string, itemId: string): Promise<Resolve
     // Fast path: check pre-populated Douyin media cache from profile/mix extraction
     const cached = getCachedDouyinMedia(awemeId);
     if (cached) {
-      const title = cached.title?.trim() || `Douyin_${awemeId}`;
-      const formats: VideoFormatOption[] = [];
-      const entries: Array<{
-        quality: string;
-        label: string;
-        ext: string;
-        mimeType: string;
-        mediaUrl: string;
-        filesizeLabel?: string;
-      }> = [
-        {
-          quality: 'HD',
-          label: 'MP4 · គ្មាន Watermark',
-          ext: 'mp4',
-          mimeType: 'video/mp4',
-          mediaUrl: cached.hdUrl,
-          filesizeLabel: formatBytesToMb(cached.hdSizeBytes),
-        },
-      ];
-      if (cached.sdUrl && cached.sdUrl !== cached.hdUrl) {
-        entries.push({
-          quality: 'SD',
-          label: 'MP4 · SD លឿន',
-          ext: 'mp4',
-          mimeType: 'video/mp4',
-          mediaUrl: cached.sdUrl,
-          filesizeLabel: formatBytesToMb(cached.sdSizeBytes),
-        });
-      }
-      if (cached.audioUrl) {
-        entries.push({
-          quality: 'audio',
-          label: 'MP3 · សំឡេងសុទ្ធ (Audio)',
-          ext: 'mp3',
-          mimeType: 'audio/mpeg',
-          mediaUrl: cached.audioUrl,
-        });
-      }
-
-      for (const entry of entries) {
-        try {
-          await assertPublicUrl(entry.mediaUrl);
-          const branded = buildBrandedFilename('douyin', title, entry.ext, entry.quality);
-          const ticketId = createTicket({
-            mediaUrl: entry.mediaUrl,
-            thumbUrl: cached.thumbUrl,
-            headers: {
-              'User-Agent': DESKTOP_UA,
-              Referer: 'https://www.douyin.com/',
-            },
-            filename: branded,
-            mimeType: entry.mimeType,
-            platform: 'douyin',
-          });
-          formats.push({
-            quality: entry.quality,
-            label: entry.label,
-            ext: entry.ext,
-            filename: branded,
-            ticketId,
-            filesizeLabel: entry.filesizeLabel,
-          });
-        } catch {
-          // Skip invalid cached URL
-        }
-      }
-
-      if (formats.length > 0) {
-        return {
-          id: itemId,
-          sourceUrl: url,
-          platform: 'douyin',
-          title,
-          author: cached.author,
-          durationSec: cached.durationSec,
-          thumbnailUrl: cached.thumbUrl ? `/api/thumb?id=${formats[0].ticketId}` : undefined,
-          brandedFilename: formats[0].filename,
-          formats,
-          status: 'ready',
-        };
-      }
+      const built = await buildResolvedFromCachedDouyin(url, cached, itemId);
+      if (built) return built;
     }
 
     const shareUrl = `https://www.iesdouyin.com/share/video/${awemeId}/`;
@@ -1078,10 +1224,20 @@ export async function resolveSingleVideo(
         const ticket = ticketStore.get(fmt.ticketId);
         if (ticket) {
           ticket.filename = updatedName;
+          if (fmt.ticketId.startsWith('vs1.')) {
+            const refreshed = encodeStatelessTicket(ticket, ticket.createdAt);
+            if (refreshed) {
+              fmt.ticketId = refreshed;
+              ticketStore.set(refreshed, { ...ticket, id: refreshed });
+            }
+          }
         }
       }
       if (result.formats[0]) {
         result.brandedFilename = result.formats[0].filename;
+        if (result.thumbnailUrl?.startsWith('/api/thumb?id=')) {
+          result.thumbnailUrl = `/api/thumb?id=${result.formats[0].ticketId}`;
+        }
       }
     }
 

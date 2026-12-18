@@ -130,45 +130,56 @@ export function resolveChromiumLaunchConfig(deps: ChromiumResolverDeps = {}): Ch
 
 export async function launchHeadlessChromium(): Promise<Browser> {
   const config = resolveChromiumLaunchConfig();
-  try {
-    const { chromium } = await import('playwright');
-    let executablePath = config.executablePath;
-    if (!executablePath) {
-      try {
-        const defaultPath = chromium.executablePath();
-        if (defaultPath && fs.existsSync(defaultPath)) {
-          executablePath = defaultPath;
-        }
-      } catch {
-        executablePath = undefined;
-      }
-    }
+  const { chromium } = await import('playwright');
 
-    if (!executablePath) {
-      throw new Error('Chromium executable unavailable on this host');
-    }
-
-    const args = executablePath && !isHeadlessShellBinary(executablePath) && !config.args.includes('--headless=new')
-      ? [...config.args, '--headless=new']
-      : config.args;
-
-    return await chromium.launch({
+  if (config.executablePath) {
+    return chromium.launch({
       headless: true,
-      executablePath,
-      args,
+      executablePath: config.executablePath,
+      args: config.args,
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (
-      msg.includes('Chromium executable unavailable') ||
-      msg.includes("Executable doesn't exist") ||
-      msg.includes('Failed to launch') ||
-      msg.includes('Cannot find package')
-    ) {
-      throw new Error(
-        'មុខងារប្រមូល Profile Douyin ស្វ័យប្រវត្តិទាមទារម៉ាស៊ីនមេ Node.js + Chromium (Serverless ដូចជា Vercel មិនមាន Chromium ទេ) — សូមបើកប្រើតាម Cloud Run / AI Studio URL ឬបិទភ្ជាប់តំណ Collection/Mix ជំនួសវិញ។'
-      );
-    }
-    throw err;
   }
+
+  // Fallback 1: Serverless Chromium (@sparticuz/chromium for Vercel / AWS Lambda)
+  try {
+    const { default: sparticuz } = await import('@sparticuz/chromium');
+    sparticuz.setGraphicsMode = false;
+    const serverlessExecutable = await sparticuz.executablePath();
+    if (serverlessExecutable) {
+      return await chromium.launch({
+        headless: true,
+        executablePath: serverlessExecutable,
+        args: Array.from(
+          new Set([
+            ...sparticuz.args,
+            '--disable-blink-features=AutomationControlled',
+            '--disable-dev-shm-usage',
+          ])
+        ),
+      });
+    }
+  } catch {
+    // Fall through to Playwright default check below
+  }
+
+  // Fallback 2: Playwright default executable if installed
+  try {
+    const defaultPath = chromium.executablePath();
+    if (defaultPath && fs.existsSync(defaultPath)) {
+      const args = !isHeadlessShellBinary(defaultPath) && !config.args.includes('--headless=new')
+        ? [...config.args, '--headless=new']
+        : config.args;
+      return await chromium.launch({
+        headless: true,
+        executablePath: defaultPath,
+        args,
+      });
+    }
+  } catch {
+    // Ignore and throw friendly message below
+  }
+
+  throw new Error(
+    'មិនអាចបើកកម្មវិធី Chromium សម្រាប់ប្រមូល Profile Douyin បានទេ — សូមព្យាយាមម្តងទៀត ឬបិទភ្ជាប់តំណ Collection/Mix ជំនួសវិញ។'
+  );
 }

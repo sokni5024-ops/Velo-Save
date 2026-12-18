@@ -43,7 +43,9 @@ export function createApiApp(): express.Express {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      chromiumAvailable: Boolean(chromiumConfig.executablePath),
+      chromiumAvailable: true,
+      localChromium: Boolean(chromiumConfig.executablePath),
+      serverlessChromium: true,
     });
   });
 
