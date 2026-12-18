@@ -1,0 +1,8 @@
+{
+  "name": "Remix VeloSave",
+  "description": "Multi-platform batch video downloader for YouTube, Facebook, TikTok, and Douyin with automatic branded file renaming and zero server storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

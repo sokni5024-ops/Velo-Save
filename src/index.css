@@ -1,0 +1,78 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", "Kantumruy Pro", system-ui, sans-serif;
+  --font-sans: "Kantumruy Pro", "Outfit", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+@keyframes velosave-indeterminate {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.velosave-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 9999px;
+  overflow: hidden;
+  background-color: #e2e8f0;
+}
+
+.velosave-progress::-webkit-progress-bar {
+  background-color: #e2e8f0;
+  border-radius: 9999px;
+}
+
+.velosave-progress::-webkit-progress-value {
+  background-color: #2563eb;
+  border-radius: 9999px;
+  transition: width 180ms ease-out;
+}
+
+.velosave-progress::-moz-progress-bar {
+  background-color: #2563eb;
+  border-radius: 9999px;
+  transition: width 180ms ease-out;
+}
+
+.velosave-progress:indeterminate::-webkit-progress-bar {
+  background: linear-gradient(90deg, #e2e8f0 0%, #3b82f6 45%, #2563eb 55%, #e2e8f0 100%);
+  background-size: 200% 100%;
+  animation: velosave-indeterminate 1.4s linear infinite;
+}
+
+.velosave-progress:indeterminate::-moz-progress-bar {
+  background: linear-gradient(90deg, #e2e8f0 0%, #3b82f6 45%, #2563eb 55%, #e2e8f0 100%);
+  background-size: 200% 100%;
+  animation: velosave-indeterminate 1.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
