@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import test from 'node:test';
 import {
+  buildAmpxCandidates,
   classifyYoutubeFailure,
   extractYoutubeId,
   parseYoutubeCookiesEnv,
   selectYoutubeCandidates,
+  solveAltchaChallenge,
 } from './youtubeExtractor.ts';
 
 test('extractYoutubeId parses youtu.be, watch, shorts, live, and embed URLs', () => {
@@ -151,4 +154,38 @@ test('selectYoutubeCandidates handles adaptive-only streams without ffmpeg clean
   assert.equal(result[0].audioUrl, undefined);
   assert.equal(result[1].quality, 'audio');
   assert.equal(result[1].mediaUrl, 'https://rr1.googlevideo.com/audio_orig');
+});
+
+test('solveAltchaChallenge solves SHA-256 PoW payload and buildAmpxCandidates exposes HD, SD, audio', async () => {
+  const salt = 'test-salt-';
+  const expectedNumber = 421;
+  const challenge = crypto.createHash('sha256').update(`${salt}${expectedNumber}`).digest('hex');
+
+  const encoded = await solveAltchaChallenge({
+    algorithm: 'SHA-256',
+    challenge,
+    maxNumber: 1000,
+    salt,
+    signature: 'sig123',
+  });
+  const decoded = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) as {
+    number: number;
+    challenge: string;
+    salt: string;
+    signature: string;
+  };
+  assert.equal(decoded.number, expectedNumber);
+  assert.equal(decoded.challenge, challenge);
+  assert.equal(decoded.salt, salt);
+  assert.equal(decoded.signature, 'sig123');
+
+  const ampx = buildAmpxCandidates('https://www.youtube.com/watch?v=zM3j9UU5bEI');
+  assert.equal(ampx.length, 3);
+  assert.equal(ampx[0].quality, 'HD');
+  assert.equal(ampx[0].lazyAmpx?.host, 'https://amp4.cc');
+  assert.equal(ampx[0].lazyAmpx?.quality, '720p');
+  assert.equal(ampx[1].quality, 'SD');
+  assert.equal(ampx[1].lazyAmpx?.quality, '480p');
+  assert.equal(ampx[2].quality, 'audio');
+  assert.equal(ampx[2].lazyAmpx?.host, 'https://amp3.cc');
 });

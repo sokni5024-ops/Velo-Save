@@ -1,10 +1,32 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { Innertube, Platform, UniversalCache } from 'youtubei.js';
 import { BotGuardClient, getChallenge } from 'bgutils-js/botguard';
 import { WebPoMinter } from 'bgutils-js/webpo';
 import { Ytdl } from '@distube/ytdl-core';
-import { assertPublicUrl, safeFetch } from './security.ts';
+import { assertPublicUrl, detectAndValidateUserUrl, safeFetch } from './security.ts';
+
+export type NotubeFormat = 'mp4hd' | 'mp4' | 'm4a';
+
+export interface NotubeLazyTicket {
+  srv: string;
+  sourceUrl: string;
+  format: NotubeFormat;
+  nameMp4: string;
+  token: string;
+}
+
+export type AmpxHost = 'https://amp4.cc' | 'https://amp3.cc';
+export type AmpxQuality = '1080p' | '720p' | '480p' | '360p' | '128k';
+
+export interface AmpxLazyTicket {
+  host: AmpxHost;
+  sourceUrl: string;
+  mediaType: 'video' | 'audio';
+  format: 'mp4' | 'm4a';
+  quality: AmpxQuality;
+}
 
 export interface RawYoutubeStream {
   url: string;
@@ -26,6 +48,8 @@ export interface YoutubeCandidate {
   mimeType: string;
   mediaUrl: string;
   audioUrl?: string;
+  lazyAmpx?: AmpxLazyTicket;
+  lazyNotube?: NotubeLazyTicket;
   filesizeLabel?: string;
   rank: number;
 }
@@ -547,6 +571,587 @@ async function tryCobaltYoutube(
   }
 }
 
+let cachedNotubeServer: { srv: string; expiresAt: number } | null = null;
+
+async function getActiveNotubeServer(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedNotubeServer && Date.now() < cachedNotubeServer.expiresAt) {
+    return cachedNotubeServer.srv;
+  }
+  try {
+    const { response } = await safeFetch('https://notube.net/en/youtube-app-482', {
+      headers: { 'User-Agent': DESKTOP_UA },
+      timeoutMs: 8000,
+    });
+    if (response.ok) {
+      const html = await response.text();
+      const sMatch =
+        html.match(/var\s+s\s*=\s*["']?(\d{1,4})["']?/) ||
+        html.match(/https:\/\/s(\d{1,4})\.notube\.net/);
+      if (sMatch?.[1] && /^\d{1,4}$/.test(sMatch[1])) {
+        cachedNotubeServer = { srv: sMatch[1], expiresAt: Date.now() + 10 * 60 * 1000 };
+        return sMatch[1];
+      }
+    }
+  } catch {
+    // Fall back to default active cluster node
+  }
+  return '61';
+}
+
+interface NotubeWeightResponse {
+  weight_total?: string;
+  name_mp4?: string;
+  titre_mp4?: string;
+  token?: string;
+  VevoUSA?: string;
+  VideoDuration?: string;
+}
+
+function decodeNotubeTitle(raw?: string): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  try {
+    const decoded = decodeURIComponent(raw.replace(/\+/g, ' ')).trim();
+    return decoded || undefined;
+  } catch {
+    return raw.trim() || undefined;
+  }
+}
+
+async function fetchNotubeWeight(
+  srv: string,
+  canonicalUrl: string,
+  format: NotubeFormat
+): Promise<NotubeWeightResponse | null> {
+  const { response } = await safeFetch(`https://s${srv}.notube.net/recover_weight.php`, {
+    method: 'POST',
+    headers: {
+      'User-Agent': DESKTOP_UA,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: 'https://notube.net',
+      Referer: 'https://notube.net/',
+    },
+    body: new URLSearchParams({
+      url: canonicalUrl,
+      format,
+      lang: 'en',
+      subscribed: 'false',
+    }).toString(),
+    timeoutMs: 10000,
+  });
+  if (!response.ok) return null;
+  const parsed = (await response.json()) as NotubeWeightResponse;
+  if (!parsed?.token || !parsed?.name_mp4) return null;
+  if (parsed.VevoUSA === '1' || parsed.VideoDuration === '1') return null;
+  return parsed;
+}
+
+async function fetchNotubeCandidates(
+  canonicalUrl: string
+): Promise<{ candidates: YoutubeCandidate[]; title?: string } | null> {
+  try {
+    const srv = await getActiveNotubeServer();
+    const specs: Array<{
+      format: NotubeFormat;
+      quality: string;
+      label: string;
+      ext: string;
+      mimeType: string;
+      rank: number;
+    }> = [
+      {
+        format: 'mp4hd',
+        quality: 'HD',
+        label: 'MP4 · HD (720p/1080p)',
+        ext: 'mp4',
+        mimeType: 'video/mp4',
+        rank: 10800,
+      },
+      {
+        format: 'mp4',
+        quality: 'SD',
+        label: 'MP4 · SD (360p/480p)',
+        ext: 'mp4',
+        mimeType: 'video/mp4',
+        rank: 4800,
+      },
+      {
+        format: 'm4a',
+        quality: 'audio',
+        label: 'M4A · សំឡេងសុទ្ធ (Audio)',
+        ext: 'm4a',
+        mimeType: 'audio/mp4',
+        rank: 1,
+      },
+    ];
+
+    const settled = await Promise.allSettled(
+      specs.map((spec) => fetchNotubeWeight(srv, canonicalUrl, spec.format))
+    );
+
+    let extractedTitle: string | undefined;
+    const candidates: YoutubeCandidate[] = [];
+
+    for (let i = 0; i < specs.length; i += 1) {
+      const res = settled[i];
+      if (res.status !== 'fulfilled' || !res.value) continue;
+      const rw = res.value;
+      const spec = specs[i];
+      if (!extractedTitle) {
+        extractedTitle = decodeNotubeTitle(rw.titre_mp4);
+      }
+      const weightNum = rw.weight_total ? Number(rw.weight_total) : NaN;
+      candidates.push({
+        quality: spec.quality,
+        label: spec.label,
+        ext: spec.ext,
+        mimeType: spec.mimeType,
+        mediaUrl: `https://s${srv}.notube.net/recover_file.php`,
+        lazyNotube: {
+          srv,
+          sourceUrl: canonicalUrl,
+          format: spec.format,
+          nameMp4: rw.name_mp4!,
+          token: rw.token!,
+        },
+        filesizeLabel: Number.isFinite(weightNum) && weightNum > 0 ? formatBytesCompact(weightNum) : undefined,
+        rank: spec.rank,
+      });
+    }
+
+    if (candidates.length === 0) return null;
+    return { candidates, title: extractedTitle };
+  } catch {
+    return null;
+  }
+}
+
+const inFlightNotubeResolves = new Map<string, Promise<string>>();
+
+async function executeNotubeRecoverFile(lazy: NotubeLazyTicket): Promise<string | null> {
+  const { response: rfRes } = await safeFetch(`https://s${lazy.srv}.notube.net/recover_file.php`, {
+    method: 'POST',
+    headers: {
+      'User-Agent': DESKTOP_UA,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: 'https://notube.net',
+      Referer: 'https://notube.net/',
+    },
+    body: new URLSearchParams({
+      url: lazy.sourceUrl,
+      format: lazy.format,
+      name_mp4: lazy.nameMp4,
+      lang: 'en',
+      token: lazy.token,
+      subscribed: 'false',
+      playlist: 'false',
+      adblock: 'false',
+    }).toString(),
+    timeoutMs: 55000,
+  });
+
+  if (!rfRes.ok) return null;
+  const rfText = await rfRes.text();
+  let retour = rfText.trim();
+  let token = lazy.token;
+  try {
+    const parsed = JSON.parse(rfText) as { retour?: string; token?: string };
+    if (parsed.retour) retour = parsed.retour;
+    if (parsed.token) token = parsed.token;
+  } catch {
+    // Plain text response
+  }
+
+  if (retour !== 'OK' || !token) return null;
+
+  const { response: dlPageRes } = await safeFetch(
+    `https://notube.net/en/download?token=${encodeURIComponent(token)}`,
+    {
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        Referer: 'https://notube.net/',
+      },
+      timeoutMs: 12000,
+    }
+  );
+  if (!dlPageRes.ok) return null;
+  const dlHtml = await dlPageRes.text();
+  const dlMatch =
+    dlHtml.match(/id="downloadButton"[^>]*href="([^"]+)"/) ||
+    dlHtml.match(/href="(https:\/\/s\d{1,4}\.notube\.net\/download\.php\?[^"]+)"/);
+  const dlUrl = dlMatch?.[1]?.replace(/&amp;/g, '&').trim();
+  if (!dlUrl) return null;
+  await assertPublicUrl(dlUrl);
+  return dlUrl;
+}
+
+export async function resolveNotubeLazyDownload(lazy: NotubeLazyTicket): Promise<string> {
+  if (!/^\d{1,4}$/.test(lazy.srv)) {
+    throw new Error('Invalid conversion node');
+  }
+  if (lazy.format !== 'mp4hd' && lazy.format !== 'mp4' && lazy.format !== 'm4a') {
+    throw new Error('Invalid conversion format');
+  }
+  const urlCheck = detectAndValidateUserUrl(lazy.sourceUrl);
+  if (!urlCheck.valid || urlCheck.platform !== 'youtube') {
+    throw new Error('Invalid YouTube source URL');
+  }
+
+  const dedupeKey = `${lazy.srv}:${lazy.format}:${lazy.token}`;
+  const existing = inFlightNotubeResolves.get(dedupeKey);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const direct = await executeNotubeRecoverFile(lazy);
+    if (direct) return direct;
+
+    // Fallback: if mp4hd fails on this video, try standard mp4 on the same server
+    if (lazy.format === 'mp4hd') {
+      const sdWeight = await fetchNotubeWeight(lazy.srv, lazy.sourceUrl, 'mp4');
+      if (sdWeight?.token && sdWeight?.name_mp4) {
+        const sdUrl = await executeNotubeRecoverFile({
+          srv: lazy.srv,
+          sourceUrl: lazy.sourceUrl,
+          format: 'mp4',
+          nameMp4: sdWeight.name_mp4,
+          token: sdWeight.token,
+        });
+        if (sdUrl) return sdUrl;
+      }
+    }
+
+    throw new Error('មិនអាចរៀបចំឯកសារទាញយក YouTube បានទេ សូមព្យាយាមម្តងទៀត');
+  })().finally(() => {
+    inFlightNotubeResolves.delete(dedupeKey);
+  });
+
+  inFlightNotubeResolves.set(dedupeKey, promise);
+  return promise;
+}
+
+export interface AltchaChallenge {
+  algorithm: string;
+  challenge: string;
+  maxNumber?: number;
+  salt: string;
+  signature: string;
+}
+
+export async function solveAltchaChallenge(ch: AltchaChallenge): Promise<string> {
+  if ((ch.algorithm || 'SHA-256').toUpperCase() !== 'SHA-256') {
+    throw new Error(`Unsupported ALTCHA algorithm: ${ch.algorithm}`);
+  }
+  const maxNumber = Math.min(Math.max(Number(ch.maxNumber) || 1_000_000, 1), 2_500_000);
+  const startedAt = Date.now();
+  let solvedNumber = -1;
+
+  for (let n = 0; n <= maxNumber; n += 1) {
+    const hash = crypto
+      .createHash('sha256')
+      .update(`${ch.salt}${n}`)
+      .digest('hex');
+    if (hash === ch.challenge) {
+      solvedNumber = n;
+      break;
+    }
+    if (n > 0 && n % 100_000 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  if (solvedNumber < 0) {
+    throw new Error('Failed to solve ALTCHA challenge');
+  }
+
+  return Buffer.from(
+    JSON.stringify({
+      algorithm: ch.algorithm || 'SHA-256',
+      challenge: ch.challenge,
+      number: solvedNumber,
+      salt: ch.salt,
+      signature: ch.signature,
+      took: Math.max(1, Date.now() - startedAt),
+    }),
+    'utf8'
+  ).toString('base64');
+}
+
+function extractCookiePairs(headers: Headers): string[] {
+  const withGetSetCookie = headers as Headers & { getSetCookie?: () => string[] };
+  const raw =
+    typeof withGetSetCookie.getSetCookie === 'function'
+      ? withGetSetCookie.getSetCookie()
+      : headers.get('set-cookie')
+        ? [headers.get('set-cookie') as string]
+        : [];
+  return raw.map((c) => c.split(';')[0]?.trim()).filter(Boolean);
+}
+
+export function buildAmpxCandidates(canonicalUrl: string): YoutubeCandidate[] {
+  return [
+    {
+      quality: 'HD',
+      label: 'MP4 · HD (720p)',
+      ext: 'mp4',
+      mimeType: 'video/mp4',
+      mediaUrl: 'https://amp4.cc/convert',
+      lazyAmpx: {
+        host: 'https://amp4.cc',
+        sourceUrl: canonicalUrl,
+        mediaType: 'video',
+        format: 'mp4',
+        quality: '720p',
+      },
+      rank: 7200,
+    },
+    {
+      quality: 'SD',
+      label: 'MP4 · SD (480p)',
+      ext: 'mp4',
+      mimeType: 'video/mp4',
+      mediaUrl: 'https://amp4.cc/convert',
+      lazyAmpx: {
+        host: 'https://amp4.cc',
+        sourceUrl: canonicalUrl,
+        mediaType: 'video',
+        format: 'mp4',
+        quality: '480p',
+      },
+      rank: 4800,
+    },
+    {
+      quality: 'audio',
+      label: 'M4A · សំឡេងសុទ្ធ (Audio)',
+      ext: 'm4a',
+      mimeType: 'audio/mp4',
+      mediaUrl: 'https://amp3.cc/convert',
+      lazyAmpx: {
+        host: 'https://amp3.cc',
+        sourceUrl: canonicalUrl,
+        mediaType: 'audio',
+        format: 'm4a',
+        quality: '128k',
+      },
+      rank: 1,
+    },
+  ];
+}
+
+const inFlightAmpxResolves = new Map<string, Promise<string>>();
+const completedAmpxCache = new Map<string, { url: string; expiresAt: number }>();
+
+async function executeAmpxJob(lazy: AmpxLazyTicket, wsTimeoutMs: number): Promise<string> {
+  const { response: homeRes } = await safeFetch(`${lazy.host}/`, {
+    headers: { 'User-Agent': DESKTOP_UA },
+    timeoutMs: 12000,
+  });
+  if (!homeRes.ok) {
+    throw new Error(`Ampx home HTTP ${homeRes.status}`);
+  }
+  const homeCookies = extractCookiePairs(homeRes.headers);
+  const html = await homeRes.text();
+  const csrfToken = html.match(/<meta\s+name="csrf-token"\s+content="([^"]+)"/i)?.[1];
+  if (!csrfToken) {
+    throw new Error('Missing CSRF token');
+  }
+
+  const { response: capRes } = await safeFetch(`${lazy.host}/captcha?context=POST:/convert`, {
+    headers: {
+      'User-Agent': DESKTOP_UA,
+      Cookie: homeCookies.join('; '),
+      Accept: 'application/json',
+      Referer: `${lazy.host}/`,
+    },
+    timeoutMs: 10000,
+  });
+  if (!capRes.ok) {
+    throw new Error(`Captcha HTTP ${capRes.status}`);
+  }
+  const capCookies = extractCookiePairs(capRes.headers);
+  const allCookies = [...homeCookies, ...capCookies].join('; ');
+  const challenge = (await capRes.json()) as AltchaChallenge;
+  const altchaPayload = await solveAltchaChallenge(challenge);
+
+  const form = new FormData();
+  form.append('url', lazy.sourceUrl);
+  form.append('type', lazy.mediaType);
+  form.append('format', lazy.format);
+  form.append('quality', lazy.quality);
+  form.append('playlist', 'false');
+  form.append('altcha', altchaPayload);
+  form.append('altcha_context', 'POST:/convert');
+  form.append('company_website', '');
+  form.append('_token', csrfToken);
+
+  const convRes = await fetch(`${lazy.host}/convert`, {
+    method: 'POST',
+    headers: {
+      'User-Agent': DESKTOP_UA,
+      Cookie: allCookies,
+      Accept: 'application/json',
+      Origin: lazy.host,
+      Referer: `${lazy.host}/`,
+      'X-CSRF-TOKEN': csrfToken,
+    },
+    body: form,
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!convRes.ok) {
+    throw new Error(`Convert HTTP ${convRes.status}`);
+  }
+
+  const convJson = (await convRes.json()) as {
+    ok?: boolean;
+    data?: { token?: string; ws_token?: string };
+  };
+  const jid = convJson?.data?.token;
+  const wsToken = convJson?.data?.ws_token;
+  if (!convJson?.ok || !jid || !wsToken) {
+    throw new Error('Missing conversion job token');
+  }
+
+  const wsUrl = `${lazy.host.replace('https://', 'wss://')}/ws`;
+  await new Promise<void>((resolve, reject) => {
+    const ws = new WebSocket(wsUrl, 'json');
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      try {
+        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
+      } catch {
+        // Ignore close errors
+      }
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const timer = setTimeout(() => fail(new Error('Conversion timed out')), wsTimeoutMs);
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ jid, token: wsToken }));
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as {
+          event?: string;
+          status?: string;
+          state?: string;
+          done?: boolean;
+          message?: string;
+        };
+        const evName = (msg.event || msg.status || msg.state || '').toLowerCase();
+        if ((evName === 'file' || evName === 'completed') && msg.done) {
+          succeed();
+        } else if (evName === 'error' || evName === 'failed') {
+          fail(new Error(msg.message || 'Conversion failed'));
+        }
+      } catch {
+        // Ignore malformed progress packet
+      }
+    };
+
+    ws.onerror = () => fail(new Error('WebSocket connection error'));
+    ws.onclose = () => {
+      if (!settled) {
+        fail(new Error('WebSocket closed before completion'));
+      }
+    };
+  });
+
+  const downloadUrl = `${lazy.host}/d/${encodeURIComponent(jid)}`;
+  await assertPublicUrl(downloadUrl);
+  return downloadUrl;
+}
+
+export async function resolveAmpxLazyDownload(lazy: AmpxLazyTicket): Promise<string> {
+  if (lazy.host !== 'https://amp4.cc' && lazy.host !== 'https://amp3.cc') {
+    throw new Error('Invalid converter host');
+  }
+  if (lazy.mediaType !== 'video' && lazy.mediaType !== 'audio') {
+    throw new Error('Invalid converter mediaType');
+  }
+  if (lazy.format !== 'mp4' && lazy.format !== 'm4a') {
+    throw new Error('Invalid converter format');
+  }
+  const urlCheck = detectAndValidateUserUrl(lazy.sourceUrl);
+  if (!urlCheck.valid || urlCheck.platform !== 'youtube') {
+    throw new Error('Invalid YouTube source URL');
+  }
+
+  const cacheKey = `${lazy.host}:${lazy.format}:${lazy.quality}:${lazy.sourceUrl}`;
+  const cached = completedAmpxCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.url;
+  }
+
+  const inFlight = inFlightAmpxResolves.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const isVercel = process.env.VERCEL === '1' || process.env.VERCEL === 'true';
+  const primaryTimeoutMs = isVercel ? 44_000 : 90_000;
+
+  const promise = (async () => {
+    try {
+      const url = await executeAmpxJob(lazy, primaryTimeoutMs);
+      completedAmpxCache.set(cacheKey, { url, expiresAt: Date.now() + 15 * 60 * 1000 });
+      return url;
+    } catch (primaryErr) {
+      // Automatic fallback from 720p/1080p down to fast 480p if HD fails or takes too long
+      if (lazy.mediaType === 'video' && (lazy.quality === '720p' || lazy.quality === '1080p')) {
+        try {
+          const sdUrl = await executeAmpxJob(
+            { ...lazy, quality: '480p' },
+            isVercel ? 35_000 : 60_000
+          );
+          completedAmpxCache.set(cacheKey, { url: sdUrl, expiresAt: Date.now() + 15 * 60 * 1000 });
+          return sdUrl;
+        } catch {
+          // Fall through to secondary fallback
+        }
+      }
+
+      // Secondary fallback to noTube if ampx fails
+      try {
+        const notube = await fetchNotubeCandidates(lazy.sourceUrl);
+        const match = notube?.candidates.find((c) =>
+          lazy.mediaType === 'audio' ? c.quality === 'audio' : c.quality === 'SD' || c.quality === 'HD'
+        );
+        if (match?.lazyNotube) {
+          const ntUrl = await resolveNotubeLazyDownload(match.lazyNotube);
+          completedAmpxCache.set(cacheKey, { url: ntUrl, expiresAt: Date.now() + 15 * 60 * 1000 });
+          return ntUrl;
+        }
+      } catch {
+        // Ignore secondary failure
+      }
+
+      throw primaryErr instanceof Error
+        ? primaryErr
+        : new Error('មិនអាចរៀបចំឯកសារទាញយក YouTube បានទេ សូមព្យាយាមម្តងទៀត');
+    }
+  })().finally(() => {
+    inFlightAmpxResolves.delete(cacheKey);
+  });
+
+  inFlightAmpxResolves.set(cacheKey, promise);
+  return promise;
+}
+
 export async function extractYoutubeMedia(
   url: string,
   options?: { ffmpegAvailable?: boolean }
@@ -853,7 +1458,12 @@ export async function extractYoutubeMedia(
   if (!author && oembed.author) author = oembed.author;
   if (oembed.thumbUrl) thumbUrl = oembed.thumbUrl;
 
-  // Strategy 4: Optional COBALT_API_URL fallback when YouTube blocks datacenter IPs
+  // Strategy 4: Free unlimited no-cookie public extractor fallback (ampx / notube)
+  if (candidates.length === 0) {
+    candidates = buildAmpxCandidates(canonicalUrl);
+  }
+
+  // Strategy 5: Optional COBALT_API_URL fallback if configured manually
   if (candidates.length === 0) {
     const cobaltCandidates = await tryCobaltYoutube(canonicalUrl, title);
     if (cobaltCandidates && cobaltCandidates.length > 0) {
@@ -865,7 +1475,7 @@ export async function extractYoutubeMedia(
     const kind = classifyYoutubeFailure(failureReasons);
     if (kind === 'bot_check' || saw403Sorry) {
       throw new YoutubeBotCheckError(
-        'YouTube កំពុងរាំងខ្ទប់ IP ម៉ាស៊ីនមេ (Bot Check / Sign in to confirm you’re not a bot) — សូមកំណត់ YOUTUBE_COOKIES ឬ COBALT_API_URL ក្នុង Environment Variables របស់ម៉ាស៊ីនមេ។'
+        'YouTube កំពុងរាំងខ្ទប់ការទាញយកបណ្តោះអាសន្ន (Bot Check) — សូមព្យាយាមម្តងទៀតក្នុងពេលបន្តិចទៀត'
       );
     }
     throw new Error(

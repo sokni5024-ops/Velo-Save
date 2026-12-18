@@ -11,6 +11,7 @@ import {
   safeFetch,
   sanitizeFilename,
 } from './security.ts';
+import { resolveAmpxLazyDownload, resolveNotubeLazyDownload } from './youtubeExtractor.ts';
 
 async function runWithConcurrency<T, R>(
   items: T[],
@@ -127,6 +128,21 @@ export function createApiApp(): express.Express {
     }
 
     try {
+      if (ticket.lazyAmpx) {
+        const ampxHost = ticket.lazyAmpx.host;
+        const resolvedUrl = await resolveAmpxLazyDownload(ticket.lazyAmpx);
+        ticket.mediaUrl = resolvedUrl;
+        ticket.headers = {
+          ...ticket.headers,
+          Referer: `${ampxHost}/`,
+        };
+        ticket.lazyAmpx = undefined;
+      } else if (ticket.lazyNotube) {
+        const resolvedUrl = await resolveNotubeLazyDownload(ticket.lazyNotube);
+        ticket.mediaUrl = resolvedUrl;
+        ticket.lazyNotube = undefined;
+      }
+
       await assertPublicUrl(ticket.mediaUrl);
       if (ticket.audioUrl) {
         await assertPublicUrl(ticket.audioUrl);
@@ -206,7 +222,7 @@ export function createApiApp(): express.Express {
       const { response } = await safeFetch(ticket.mediaUrl, {
         method: 'GET',
         headers: upstreamHeaders,
-        timeoutMs: 60000,
+        timeoutMs: 120000,
       });
 
       if (!response.ok && response.status !== 206) {

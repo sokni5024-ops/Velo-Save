@@ -9,12 +9,19 @@ import {
   sanitizeFilename,
   type RenameOptions,
 } from './security.ts';
-import { extractYoutubeMedia, isConfiguredCobaltMediaUrl } from './youtubeExtractor.ts';
+import {
+  extractYoutubeMedia,
+  isConfiguredCobaltMediaUrl,
+  type AmpxLazyTicket,
+  type NotubeLazyTicket,
+} from './youtubeExtractor.ts';
 
 export interface DownloadTicket {
   id: string;
   mediaUrl: string;
   audioUrl?: string;
+  lazyAmpx?: AmpxLazyTicket;
+  lazyNotube?: NotubeLazyTicket;
   thumbUrl?: string;
   headers: Record<string, string>;
   filename: string;
@@ -54,6 +61,11 @@ const TRUSTED_MEDIA_CDN_SUFFIXES = [
   'googlevideo.com',
   'ytimg.com',
   'ggpht.com',
+  'notube.net',
+  'notube.lol',
+  'amp4.cc',
+  'amp3.cc',
+  'ampx.cc',
   'akamaized.net',
   '163.com',
   '126.net',
@@ -94,9 +106,38 @@ export function encodeStatelessTicket(
   if (!isTrustedMediaCdnUrl(input.mediaUrl)) return null;
   const safeThumb =
     input.thumbUrl && isTrustedMediaCdnUrl(input.thumbUrl) ? input.thumbUrl : undefined;
+  const nt =
+    input.lazyNotube &&
+    /^\d{1,4}$/.test(input.lazyNotube.srv) &&
+    (input.lazyNotube.format === 'mp4hd' ||
+      input.lazyNotube.format === 'mp4' ||
+      input.lazyNotube.format === 'm4a')
+      ? {
+          s: input.lazyNotube.srv,
+          u: input.lazyNotube.sourceUrl,
+          fmt: input.lazyNotube.format,
+          n: input.lazyNotube.nameMp4,
+          k: input.lazyNotube.token,
+        }
+      : undefined;
+  const ax =
+    input.lazyAmpx &&
+    (input.lazyAmpx.host === 'https://amp4.cc' || input.lazyAmpx.host === 'https://amp3.cc') &&
+    (input.lazyAmpx.mediaType === 'video' || input.lazyAmpx.mediaType === 'audio') &&
+    (input.lazyAmpx.format === 'mp4' || input.lazyAmpx.format === 'm4a')
+      ? {
+          h: input.lazyAmpx.host,
+          u: input.lazyAmpx.sourceUrl,
+          t: input.lazyAmpx.mediaType,
+          f: input.lazyAmpx.format,
+          q: input.lazyAmpx.quality,
+        }
+      : undefined;
   const payload = {
     u: input.mediaUrl,
     ...(safeThumb ? { t: safeThumb } : {}),
+    ...(ax ? { ax } : {}),
+    ...(nt ? { nt } : {}),
     f: sanitizeFilename(input.filename) || 'VeloSave_video.mp4',
     m: input.mimeType || 'video/mp4',
     p: input.platform,
@@ -112,6 +153,20 @@ export function decodeStatelessTicket(id: string): DownloadTicket | null {
     const parsed = JSON.parse(raw) as {
       u?: unknown;
       t?: unknown;
+      ax?: {
+        h?: unknown;
+        u?: unknown;
+        t?: unknown;
+        f?: unknown;
+        q?: unknown;
+      };
+      nt?: {
+        s?: unknown;
+        u?: unknown;
+        fmt?: unknown;
+        n?: unknown;
+        k?: unknown;
+      };
       f?: unknown;
       m?: unknown;
       p?: unknown;
@@ -137,9 +192,59 @@ export function decodeStatelessTicket(id: string): DownloadTicket | null {
         : 'douyin';
     const thumbUrl =
       typeof parsed.t === 'string' && isTrustedMediaCdnUrl(parsed.t) ? parsed.t : undefined;
+
+    let lazyAmpx: AmpxLazyTicket | undefined;
+    if (
+      parsed.ax &&
+      (parsed.ax.h === 'https://amp4.cc' || parsed.ax.h === 'https://amp3.cc') &&
+      typeof parsed.ax.u === 'string' &&
+      (parsed.ax.t === 'video' || parsed.ax.t === 'audio') &&
+      (parsed.ax.f === 'mp4' || parsed.ax.f === 'm4a') &&
+      (parsed.ax.q === '1080p' ||
+        parsed.ax.q === '720p' ||
+        parsed.ax.q === '480p' ||
+        parsed.ax.q === '360p' ||
+        parsed.ax.q === '128k')
+    ) {
+      const check = detectAndValidateUserUrl(parsed.ax.u);
+      if (check.valid && check.platform === 'youtube') {
+        lazyAmpx = {
+          host: parsed.ax.h,
+          sourceUrl: parsed.ax.u,
+          mediaType: parsed.ax.t,
+          format: parsed.ax.f,
+          quality: parsed.ax.q,
+        };
+      }
+    }
+
+    let lazyNotube: NotubeLazyTicket | undefined;
+    if (
+      parsed.nt &&
+      typeof parsed.nt.s === 'string' &&
+      /^\d{1,4}$/.test(parsed.nt.s) &&
+      typeof parsed.nt.u === 'string' &&
+      (parsed.nt.fmt === 'mp4hd' || parsed.nt.fmt === 'mp4' || parsed.nt.fmt === 'm4a') &&
+      typeof parsed.nt.n === 'string' &&
+      typeof parsed.nt.k === 'string'
+    ) {
+      const check = detectAndValidateUserUrl(parsed.nt.u);
+      if (check.valid && check.platform === 'youtube') {
+        lazyNotube = {
+          srv: parsed.nt.s,
+          sourceUrl: parsed.nt.u,
+          format: parsed.nt.fmt,
+          nameMp4: parsed.nt.n,
+          token: parsed.nt.k,
+        };
+      }
+    }
+
     return {
       id,
       mediaUrl: parsed.u,
+      lazyAmpx,
+      lazyNotube,
       thumbUrl,
       headers: getServerlessDefaultHeaders(platform),
       filename:
@@ -285,6 +390,8 @@ async function resolveYoutube(url: string, itemId: string): Promise<ResolvedVide
       const ticketId = createTicket({
         mediaUrl: item.mediaUrl,
         audioUrl: item.audioUrl,
+        lazyAmpx: item.lazyAmpx,
+        lazyNotube: item.lazyNotube,
         thumbUrl,
         headers: {
           'User-Agent': userAgent || DESKTOP_UA,
